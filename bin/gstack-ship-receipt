@@ -43,7 +43,7 @@ import { resolveReviewCapMode } from '../lib/review-convergence-bridge';
 import { fromRecordedRefusal, isAttemptScopedStopReason, isDerivedRetroactiveUnlockRefusal, isHardPermanentStopLock, isMachineLocalRefusalReason, isMachineWrittenStopReason, isPermanentConvergenceStop, isPreservedMachineLocalStopReason, isReversibleTwoRoundCapReason, isTransientOrReversibleStop, isTransientRefusalReason, sanitizeStopReason } from '../lib/review-convergence-types';
 import { isReceiptStopPermanentWithLedger, isStopPermanentWithLedger } from '../lib/review-convergence-voices';
 import { countRunLocalVoicesForWrite, findingId, isSupersededCapRefusal, partitionBranchRecordsForStop, priorLocalRecordsForWrite, resolvePriorMarkNeeds, stopRunUpperBoundMs } from '../lib/branch-review-starts';
-import { holdId, holdsNotIn, typedHolds, withHoldMarkers } from '../lib/owner-hold';
+import { holdId, holdsNotIn, rejectedHolds, typedHolds, withHoldMarkers, withoutHoldMarkers } from '../lib/owner-hold';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -143,8 +143,10 @@ const HELP = `gstack-ship-receipt — the \`\`\`gstack-ship-receipt\`\`\` block 
                                       (crew/docs/troubleshooting.md#stop-unbound)
                                       A hold you type in --reason without --pr goes into the branch's open PR as a time and an id, never its text
                                       (HOLD_SHARED:); when that fails, other machines cannot see the hold and stop exits 1
-  hold [--pr <n>] [--repo <r>]        put the holds typed on this machine into the branch's open PR the same way; write and
-                                      gstack-ship-queue ready do this first
+  hold [--pr <n>] [--repo <r>] [--branch <b>]
+                                      put the holds on this machine, typed or a rejected ship_hold approval, into the branch's open PR
+                                      the same way, and take out a rejection the owner has since approved; write and
+                                      gstack-ship-queue ready do this first, and gstack-approvals add for a rejection
   abandoned --pr <n> | --body <file> --run <id> --by <who> --reason <one line>
                                       gstack-ship-run abandon's PR-body half: a mark:abandoned entry in the runs block (RUN_ABANDON_MARK:)
   docs-caps [--base <ref>]            /ship Step 14.5: one DOCS_CAP: <path> <bytes>/<max> ok|over line per docs.caps entry of the
@@ -1856,7 +1858,7 @@ const runsBlockLeaks = (body: string) => publicReceiptLeaks({ [RUNS_FENCE]: rece
  * open, since a merged or closed PR's body is a record (GST-4105).
  */
 function prOffBranch(rest: string[], pr: string): string | null {
-  const branch = git(['branch', '--show-current']), repo = flag(rest, '--repo');
+  const branch = flag(rest, '--branch') || git(['branch', '--show-current']), repo = flag(rest, '--repo');
   if (!branch) return `this checkout has no branch, so PR #${pr} cannot be matched to it`;
   const remote = git(['config', '--get', `branch.${branch}.pushRemote`]) || git(['config', '--get', 'remote.pushDefault']) || 'origin';
   const pushTo = /([^/:]+)\/([^/]+?)(?:\.git)?\/*$/.exec(git(['config', '--get', `remote.${remote}.pushurl`]) || git(['config', '--get', `remote.${remote}.url`]) || '');
@@ -1871,18 +1873,21 @@ function prOffBranch(rest: string[], pr: string): string | null {
   return v.state === 'OPEN' ? null : `PR #${pr} is ${typeof v.state === 'string' ? v.state.toLowerCase() : 'in a state gh pr view did not name'}, not open`;
 }
 
-/** Puts this machine's typed holds into the branch's open PRs, without their text. False when a PR may be missing one. */
+/** Puts this machine's typed holds and rejected ship_hold approvals into the branch's open PRs, without their text, and takes out the rejections the owner has since approved. False when a PR may be out of date. */
 function shareHolds(repoRoot: string, rest: string[]): boolean {
-  const holds = typedHolds(repoRoot);
-  if (!holds.length) return true;
+  const branch = flag(rest, '--branch') || git(['branch', '--show-current'], repoRoot);
+  const [head, tree] = (branch && git(['rev-parse', `${branch}^{commit}`, `${branch}^{tree}`], repoRoot) || git(['rev-parse', 'HEAD', 'HEAD^{tree}'], repoRoot) || '').split('\n') as [string, string];
+  const rejected = branch ? rejectedHolds(repoRoot, branch, { head, tree }) : { holds: [], cleared: [], unreadable: undefined };
+  const holds = [...typedHolds(repoRoot, process.env, branch || undefined), ...rejected.holds];
+  if (!holds.length && !rejected.cleared.length && !rejected.unreadable) return true;
   const repo = flag(rest, '--repo') ? ['--repo', flag(rest, '--repo')!] : [], named = flag(rest, '--pr');
   const unseen = (why: string) => {
-    process.stderr.write(`HOLD_NOT_SHARED: other machines cannot see the owner hold on this branch (${why}); until they can, one of them may land it. fix: gstack-ship-receipt hold --pr <n>\n`);
+    process.stderr.write(holds.length || rejected.unreadable ? `HOLD_NOT_SHARED: other machines cannot see the owner hold on this branch (${why}); until they can, one of them may land it. fix: gstack-ship-receipt hold --pr <n>\n`
+      : `HOLD_NOT_CLEARED: other machines may still see an owner hold the owner has approved (${why}); until it is gone they refuse to land. fix: gstack-ship-receipt hold --pr <n>\n`);
     return false;
   };
   let prs = named ? [named] : [];
-  if (!named) {
-    const branch = git(['branch', '--show-current'], repoRoot);
+  if (!named && git(['remote'], repoRoot)) {
     if (!branch) return unseen('this checkout has no branch');
     const r = gh(['pr', 'list', '--head', branch, '--state', 'open', ...repo, '--json', 'number,isCrossRepository']);
     let found: Array<{ number?: unknown }> | undefined;
@@ -1890,20 +1895,21 @@ function shareHolds(repoRoot: string, rest: string[]): boolean {
     if (!Array.isArray(found)) return unseen(`gh pr list failed: ${r.err.split('\n')[0] || 'no JSON'}`);
     prs = found.map(p => String(p.number));
   }
-  let shared = true, onBranch = 0;
+  let shared = !rejected.unreadable || unseen(`the approval record cannot be read: ${rejected.unreadable}`), onBranch = 0;
   for (const pr of prs) {
-    const off = prOffBranch(repo, pr);
+    const off = prOffBranch([...repo, ...(branch ? ['--branch', branch] : [])], pr);
     if (off) { if (named || !/^PR #\d+'s head (?:is on|branch is) /.test(off)) shared = unseen(off); continue; }
     onBranch += 1;
     const read = readBody(['--pr', pr, ...repo]);
     if (!read.ok) { shared = unseen(read.why); continue; }
-    const missing = holdsNotIn(read.body, holds);
-    if (!missing.length) continue;
-    const err = postBody(repo, pr, withHoldMarkers(read.body, missing), { stderrHandoff: true });
+    const body = withoutHoldMarkers(read.body, rejected.cleared), missing = holdsNotIn(body, holds);
+    if (!missing.length && body === read.body) continue;
+    const err = postBody(repo, pr, withHoldMarkers(body, missing), { stderrHandoff: true });
     if (err) { shared = unseen(err); continue; }
-    process.stderr.write(`HOLD_SHARED: PR #${pr} shows owner hold ${missing.map(holdId).join(', ')} without its text${hostPublishes() ? '; other machines cannot see it until the HOST_PUBLISH: edit above is made' : ''}\n`);
+    if (body !== read.body) process.stderr.write(`HOLD_CLEARED: PR #${pr} no longer shows the hold the owner approved\n`);
+    if (missing.length) process.stderr.write(`HOLD_SHARED: PR #${pr} shows owner hold ${missing.map(holdId).join(', ')} without its text${hostPublishes() ? '; other machines cannot see it until the HOST_PUBLISH: edit above is made' : ''}\n`);
   }
-  if (!onBranch && !named && shared) process.stderr.write('HOLD_LOCAL: this branch has no open PR, so only this machine has the hold; gstack-ship-receipt write --pr and gstack-ship-queue ready put it into the PR once there is one\n');
+  if (!onBranch && !named && shared && holds.length) process.stderr.write('HOLD_LOCAL: this branch has no open PR, so only this machine has the hold; gstack-ship-receipt write --pr and gstack-ship-queue ready put it into the PR once there is one\n');
   return shared;
 }
 

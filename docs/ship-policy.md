@@ -2156,6 +2156,14 @@ record the landing machine reads. An approval that doesn't name the hold lifts
 nothing, a later hold blocks again, and gstack's own stops, open findings and
 rejected approvals still block.
 
+**Rejected approvals reach every machine too.** `gstack-approvals add` with a
+`ship_hold` scope and `--outcome rejected` puts the same marker into the open
+pull request, and `write` and `ready` add it to one opened later. When the owner
+approves on the machine that recorded the rejection, gstack takes the marker out
+and the other machines can land. If GitHub can't be reached, the answer is still
+saved and the command warns with `HOLD_NOT_SHARED` or `HOLD_NOT_CLEARED`;
+`gstack-ship-receipt hold`, or the next `write` or `ready`, finishes the job.
+
 <a id="ruled-notes"></a>
 **Ruled notes (GST-1537).** R51's other answer to an open finding is a ruling
 that it ships as a disclosed note, with the note listed, recorded one finding per
